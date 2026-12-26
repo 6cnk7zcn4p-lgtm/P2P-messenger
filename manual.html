@@ -34,8 +34,8 @@ header{display:flex;justify-content:space-between;align-items:center;margin-bott
 <div id="inputBar" class="input-bar"><div class="input-inner"><input id="message" type="text" placeholder="message..." autocomplete="off" disabled><button id="send" disabled>→</button></div></div>
 <div id="qrModal" class="modal"><div class="modal-box"><div class="modal-title">QR для обміну</div><div id="qrcode"></div><button id="qrClose" class="modal-button">Закрити</button></div></div>
 <div id="scannerModal" class="modal"><div class="modal-box"><div class="modal-title">Сканувати QR</div><div class="scanner-wrap"><video id="video" autoplay playsinline muted></video><div class="scanner-frame"></div></div><div id="scanStatus" class="scan-status">Наведи камеру на QR</div><button id="scanClose" class="modal-button">Скасувати</button></div></div>
-<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" integrity="sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx" crossorigin="anonymous"></script>
 <script>
 'use strict';
 
@@ -397,3 +397,4 @@ readURLPayload();
 </script>
 </body>
 </html>
+
