@@ -13,3 +13,9 @@ Nicknames are public rendezvous names, **not authenticated or globally reserved 
 Test: node --test protocol.test.mjs
 
 UI/state-machine simulation (mock browser, MQTT and RTC): `node --experimental-vm-modules ui-smoke.cjs`. A separate live MQTT smoke run validated nickname discovery, incoming identity fields and encrypted offer/answer transfer; real WebRTC between devices still needs testing.
+
+
+## Photos (v1.2)
+New automatic clients negotiate photo support in encrypted Offer/Answer. Old clients remain text-only. Select an image using the attachment button while P2P is online. The sender redraws it as a new JPEG (long side up to 1600 px, encoded size up to 2 MiB), without sending original metadata or filename. Small binary frames travel on the ordered WebRTC DataChannel, not MQTT. Up to six previews remain in memory during the connection; no download button, no gallery writing. Disconnect/pagehide clears previews and chat. Original files, recipient screenshots, and OS traces cannot be controlled.
+
+Tests: `node --test protocol.test.mjs native-identity.test.mjs photo.test.mjs`; `node --experimental-vm-modules ui-smoke.cjs`. See SECURITY-AUDIT.md for review scope and remaining risks.
