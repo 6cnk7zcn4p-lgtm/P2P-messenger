@@ -11,7 +11,7 @@ export function normalizeNick(s){
   return n;
 }
 export function validID(id){return typeof id==='string'&&/^[A-Za-z0-9_-]{32}$/.test(id);}
-export const nativeIdentityAvailable=()=>typeof globalThis.window?.webkit?.messageHandlers?.p2pIdentity?.postMessage==='function';
+export const nativeIdentityAvailable=()=>!!globalThis.window?.webkit?.messageHandlers?.p2pIdentity;
 async function nativeCall(body){return window.webkit.messageHandlers.p2pIdentity.postMessage(body);}
 async function checkedNativeIdentity(value){
   if(!value||value.native!==true||normalizeNick(value.nick)!==value.nick)throw Error('Некоректна ідентичність iPhone');
