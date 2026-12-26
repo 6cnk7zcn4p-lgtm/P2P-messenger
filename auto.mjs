@@ -16,7 +16,7 @@ function soundUI(){
   b.setAttribute('aria-pressed',String(soundEnabled));
 }
 async function unlockAudio(){
-  if(!soundEnabled||document.hidden)return;
+  if(!soundEnabled)return;
   try{
     if(!audioContext){
       const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)return;
@@ -34,7 +34,7 @@ async function unlockAudio(){
   }catch{/* Autoplay restrictions must never interrupt messaging. */}
 }
 function playNotice(kind='message',preview=false){
-  if(!soundEnabled||document.hidden||audioContext?.state!=='running'||!clickBuffer||!audioMaster)return;
+  if(!soundEnabled||audioContext?.state!=='running'||!clickBuffer||!audioMaster)return;
   if(!preview&&kind!=='call'&&Date.now()-lastClick<180)return;
   lastClick=Date.now();
   try{
