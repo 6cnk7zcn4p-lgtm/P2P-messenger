@@ -1,4 +1,5 @@
-import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs?v=ios-1.1.1';
+import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs?v=1.2';
+import {preparePhoto,sendPhoto,PhotoReceiver} from './photo.mjs?v=1.2';
 const $=id=>document.getElementById(id);
 if(nativeIdentityAvailable())window.__p2pNativeIdentityV1=true;
 const BROKER='wss://broker.emqx.io:8084/mqtt';
@@ -8,7 +9,20 @@ let me,contacts=[],client=null,ready=false,search=null,pending=null,session=null
 const fail=e=>{$('notice').textContent=String(e?.message||e);};
 const clearNotice=()=>{$('notice').textContent='';};
 function state(text,online=false){$('rtcStatus').textContent='P2P: '+text;$('rtcStatus').classList.toggle('online',online);}
-function log(s,type='system'){const d=document.createElement('div');d.className='message '+type;d.textContent=s;$('messages').append(d);$('messages').scrollTop=$('messages').scrollHeight;}
+function log(s,type='system'){const d=document.createElement('div');d.className='message '+type;d.textContent=s;$('messages').append(d);trimMessages();$('messages').scrollTop=$('messages').scrollHeight;}
+function trimMessages(){const list=$('messages');while(list.children.length>120){const first=list.children[0];if(first.dataset?.photoUrl&&session){URL.revokeObjectURL(first.dataset.photoUrl);session.photos=session.photos.filter(x=>x.node!==first);}first.remove();}}
+function photoStatus(text){$('photoStatus').textContent=text;}
+function dropPhotos(s){s.receiver?.reset();for(const p of s.photos){URL.revokeObjectURL(p.url);p.node.remove();}s.photos=[];photoStatus('');$('photoInput').value='';}
+function showPhoto(s,bytes,mine){
+  if(session!==s)return;
+  while(s.photos.length>=6){const old=s.photos.shift();URL.revokeObjectURL(old.url);old.node.remove();}
+  const url=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'})), wrapper=document.createElement('div');
+  wrapper.className='message photo '+(mine?'me':'peer');wrapper.dataset.photoUrl=url;
+  const title=document.createElement('small');title.textContent=mine?'→ Фото':'← Фото';
+  const image=document.createElement('img');image.src=url;image.alt=mine?'Надіслане фото':'Отримане фото';image.draggable=false;
+  image.oncontextmenu=e=>e.preventDefault();image.onerror=()=>{if(session===s){URL.revokeObjectURL(url);wrapper.remove();s.photos=s.photos.filter(x=>x.url!==url);photoStatus('Фото не вдалося відкрити');}};wrapper.append(title,image);$('messages').append(wrapper);
+  s.photos.push({node:wrapper,url});trimMessages();$('messages').scrollTop=$('messages').scrollHeight;
+}
 function targetNick(){try{return normalizeNick($('target').value)}catch{return null}}
 function controls(){
   const busy=!!(session||search||pending);
@@ -16,6 +30,7 @@ function controls(){
   $('target').disabled=busy;$('forget').disabled=busy||!contacts.some(c=>c.nick===targetNick());
   $('changeNick').disabled=busy;$('hangup').disabled=!session;
   const online=session?.channel?.readyState==='open';
+  $('photoButton').disabled=!online||!session?.peerPhotos||session?.sendingPhoto;
   $('message').disabled=!online;$('send').disabled=!online;
 }
 function relayState(connected,label){ready=connected;$('relayStatus').textContent='сигналінг: '+label;$('relayStatus').classList.toggle('online',connected);controls();}
@@ -116,24 +131,26 @@ function waitICE(pc){
   });
 }
 function stop(s,reason='З’єднання завершено'){
-  if(session!==s)return;session=null;ended.set(s.sid,Date.now());prune(ended);
+  if(session!==s)return;dropPhotos(s);session=null;ended.set(s.sid,Date.now());prune(ended);
   clearInterval(s.retry);clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);
   try{s.channel?.close();s.pc.close()}catch{}
-  state('offline');log(reason);controls();
+  $('messages').replaceChildren();$('message').value='';state('offline');log(reason);controls();
 }
 function setupChannel(s,ch){
   if(session!==s){ch.close();return;}
-  s.channel=ch;
+  if(s.channel&&s.channel!==ch){ch.close();return;}
+  s.channel=ch;ch.binaryType='arraybuffer';
+  s.receiver=new PhotoReceiver(bytes=>{if(session===s){showPhoto(s,bytes,false);photoStatus('Фото отримано');}},()=>{if(session===s)photoStatus('Фото не прийнято');},pct=>{if(session===s)photoStatus('Отримання: '+pct+'%');});
   const online=()=>{if(session!==s)return;clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);clearInterval(s.retry);state('online',true);log('Прямий P2P-канал відкрито');controls()};
   ch.onopen=online;ch.onclose=()=>stop(s,'Канал закрито');ch.onerror=()=>{if(session===s)log('Помилка DataChannel')};
-  ch.onmessage=e=>{if(session===s&&typeof e.data==='string'&&e.data.length<=4000)log('← '+e.data,'peer')};
+  ch.onmessage=e=>{if(session!==s)return;if(typeof e.data==='string'){if(e.data.length<=4000)log('← '+e.data,'peer');}else if(s.peerPhotos)s.receiver.feed(e.data);};
   if(ch.readyState==='open')online();
 }
 function newSession(peer,sid,role){
-  const pc=new RTCPeerConnection(ICE),s={peer,sid,role,pc,channel:null,answer:null,applying:false,retry:null,timeout:null,disconnectTimer:null};
+  const pc=new RTCPeerConnection(ICE),s={peer,sid,role,pc,channel:null,answer:null,applying:false,retry:null,timeout:null,disconnectTimer:null,peerPhotos:false,sendingPhoto:false,photos:[],receiver:null};
   session=s;$('chat').hidden=false;$('chatTitle').textContent='@'+peer.nick;$('messages').replaceChildren();state('connecting...');log('Встановлення прямого з’єднання...');
   s.timeout=setTimeout(()=>stop(s,'Не вдалося підключитися. Перевір мережу або чи прийнято виклик.'),90000);
-  pc.ondatachannel=e=>setupChannel(s,e.channel);
+  pc.ondatachannel=e=>{if(e.channel.label&&e.channel.label!=='chat'){e.channel.close();return;}setupChannel(s,e.channel);};
   pc.onconnectionstatechange=()=>{
     if(session!==s)return;
     if(pc.connectionState==='failed'||pc.connectionState==='closed'){stop(s,'ICE не встановлено. Спробуй іншу мережу.');}
@@ -148,7 +165,7 @@ async function call(peer){
     setupChannel(s,s.pc.createDataChannel('chat',{ordered:true}));
     await s.pc.setLocalDescription(await s.pc.createOffer());checkLive(s);
     const sdp=await waitICE(s.pc);checkLive(s);
-    const body={type:'offer',sid:s.sid,sdp,card:card(me),target:peer.nick};
+    const body={type:'offer',sid:s.sid,sdp,card:card(me),target:peer.nick,photos:1};
     const send=()=>{if(session===s&&!s.applying)signal(peer,body).catch(e=>{if(session===s)fail(e)});};
     send();s.retry=setInterval(send,5000);log('Запит до @'+peer.nick+' надіслано. Очікую прийняття...');
   }catch(e){if(session===s){fail(e);stop(s,'Не вдалося створити Offer');}}
@@ -189,11 +206,11 @@ async function accept(){
   if(!pending)return;const p=pending;
   try{remember(p.peer);}catch(e){fail(e);closePending(true);return;}
   closePending();$('target').value=p.peer.nick;
-  const s=newSession(p.peer,p.body.sid,'callee');
+  const s=newSession(p.peer,p.body.sid,'callee');s.peerPhotos=p.body.photos===1;
   try{
     await s.pc.setRemoteDescription({type:'offer',sdp:p.body.sdp});checkLive(s);
     await s.pc.setLocalDescription(await s.pc.createAnswer());checkLive(s);
-    const sdp=await waitICE(s.pc);checkLive(s);s.answer={type:'answer',sid:s.sid,sdp};
+    const sdp=await waitICE(s.pc);checkLive(s);s.answer={type:'answer',sid:s.sid,sdp,photos:1};
     await signal(p.peer,s.answer).catch(e=>{if(session===s)fail(e)});
     log('Answer створено автоматично');
   }catch(e){if(session===s){fail(e);stop(s,'Не вдалося створити Answer');}}
@@ -214,7 +231,7 @@ async function receive(raw){
   const s=session;
   if(!s||s.peer.box!==peer.box||s.peer.pub!==peer.pub||s.sid!==b.sid)return;
   if(b.type==='answer'&&s.role==='caller'&&!s.applying&&s.pc.signalingState==='have-local-offer'){
-    s.applying=true;clearInterval(s.retry);
+    s.applying=true;s.peerPhotos=b.photos===1;clearInterval(s.retry);
     try{await s.pc.setRemoteDescription({type:'answer',sdp:b.sdp});checkLive(s);log('Answer отримано. ICE підключається...');}
     catch(e){if(session===s){fail(e);stop(s,'Не вдалося застосувати Answer');}}
   }else if(b.type==='hangup')stop(s,'Співрозмовник завершив з’єднання');
@@ -243,8 +260,21 @@ $('forget').onclick=()=>{
   try{const next=contacts.filter(c=>c.nick!==nick);localStorage.setItem(CONTACTS,JSON.stringify(next));contacts=next;showContacts();controls();}catch(e){fail(e)}
 };
 $('hangup').onclick=()=>{const s=session;if(s){signal(s.peer,{type:'hangup',sid:s.sid}).catch(()=>{});stop(s)}};
+$('photoButton').onclick=()=>{if(session?.peerPhotos&&session.channel?.readyState==='open'&&!session.sendingPhoto)$('photoInput').click();};
+$('photoInput').onchange=async()=>{
+  const input=$('photoInput'),file=input.files?.[0],s=session;input.value='';
+  if(!file||!s?.peerPhotos||s.channel?.readyState!=='open'||s.sendingPhoto)return;
+  s.sendingPhoto=true;controls();photoStatus('Обробка фото...');
+  try{
+    const bytes=await preparePhoto(file);checkLive(s);
+    await sendPhoto(s.channel,bytes,()=>session===s,pct=>photoStatus('Надсилання: '+pct+'%'));
+    checkLive(s);showPhoto(s,bytes,true);photoStatus('Фото передано в канал');
+  }catch(e){if(session===s)photoStatus(e.message||'Помилка фото');}
+  finally{if(session===s){s.sendingPhoto=false;controls();}}
+};
 $('messageForm').onsubmit=e=>{e.preventDefault();const text=$('message').value.trim(),s=session;if(!text||s?.channel?.readyState!=='open')return;try{s.channel.send(text);log('→ '+text,'me');$('message').value=''}catch(e){fail(e)}};
-window.addEventListener('pagehide',()=>{stopSearch();closePending();if(session)stop(session);const old=client;client=null;old?.end(true)});
+window.addEventListener('pagehide',()=>{stopSearch();closePending();if(session)stop(session);$('messages').replaceChildren();$('message').value='';const old=client;client=null;old?.end(true)});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 (async()=>{try{if(!window.isSecureContext||!crypto.subtle)throw Error('Потрібен HTTPS та сучасний браузер');me=await identityStore();if(me)await profile();else $('start').disabled=false;}catch(e){fail(e)}})();
+
 
