@@ -1,5 +1,6 @@
-import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE} from './protocol.mjs';
+import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs';
 const $=id=>document.getElementById(id);
+if(nativeIdentityAvailable())window.__p2pNativeIdentityV1=true;
 const BROKER='wss://broker.emqx.io:8084/mqtt';
 const ICE={iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']}]};
 const CONTACTS='p2p-nick-contacts-v2';
@@ -20,6 +21,9 @@ function controls(){
 function relayState(connected,label){ready=connected;$('relayStatus').textContent='сигналінг: '+label;$('relayStatus').classList.toggle('online',connected);controls();}
 function openDB(){return new Promise((ok,no)=>{const r=indexedDB.open('p2p-nick-identity-v2',1);r.onupgradeneeded=()=>r.result.createObjectStore('data');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
 async function identityStore(value){
+  // Native identity has already been saved atomically by makeIdentity.
+  // Never fall back to ephemeral identity if the native bridge fails.
+  if(nativeIdentityAvailable())return value||loadNativeIdentity();
   const db=await openDB();
   return new Promise((ok,no)=>{const tx=db.transaction('data',value?'readwrite':'readonly'),st=tx.objectStore('data'),r=value?st.put(value,'identity'):st.get('identity');let result;r.onsuccess=()=>result=r.result;tx.oncomplete=()=>{db.close();ok(result)};tx.onerror=tx.onabort=()=>{db.close();no(tx.error||Error('IndexedDB error'))};});
 }
@@ -223,7 +227,7 @@ $('start').onclick=async()=>{
   catch(e){fail(e);}finally{$('start').disabled=false;}
 };
 $('changeNick').onclick=()=>{
-  if(session||search||pending||!confirm('Змінити нік? Буде створено новий ключ. Співрозмовники мають підтвердити його заново.'))return;
+  if(session||search||pending||!confirm(nativeIdentityAvailable()?'Змінити нік? Ключ iPhone залишиться, але новий нік потрібно підтвердити.':'Змінити нік? Буде створено новий ключ. Співрозмовники мають підтвердити його заново.'))return;
   const old=client;client=null;old?.end(true);relayState(false,'offline');$('profile').hidden=true;$('dial').hidden=true;$('chat').hidden=true;$('setup').hidden=false;$('nickname').value=me.nick;$('nickname').focus();
 };
 $('target').oninput=controls;$('dialForm').onsubmit=e=>{e.preventDefault();startSearch()};
@@ -243,3 +247,4 @@ $('messageForm').onsubmit=e=>{e.preventDefault();const text=$('message').value.t
 window.addEventListener('pagehide',()=>{stopSearch();closePending();if(session)stop(session);const old=client;client=null;old?.end(true)});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 (async()=>{try{if(!window.isSecureContext||!crypto.subtle)throw Error('Потрібен HTTPS та сучасний браузер');me=await identityStore();if(me)await profile();}catch(e){fail(e)}})();
+
