@@ -1,10 +1,10 @@
-import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs?v=1.2';
+import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs?v=1.4';
 import {preparePhoto,sendPhoto,PhotoReceiver} from './photo.mjs?v=1.2';
 import {AVCall,AV_PREFIX} from './av.mjs?v=1.3';
 const $=id=>document.getElementById(id);
 if(nativeIdentityAvailable())window.__p2pNativeIdentityV1=true;
 const BROKER='wss://broker.emqx.io:8084/mqtt';
-const ICE={iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']}]};
+import {ICE,IceExchange,MAX_ROUND} from './ice.mjs?v=1.4';
 const CONTACTS='p2p-nick-contacts-v2';
 let me,contacts=[],client=null,ready=false,search=null,pending=null,session=null,seen=new Map(),ended=new Map(),lookups=new Map(),queue=Promise.resolve(),queued=0;
 const fail=e=>{$('notice').textContent=String(e?.message||e);};
@@ -150,7 +150,7 @@ function controls(){
   $('call').disabled=!ready||busy||!targetNick();
   $('target').disabled=busy;$('forget').disabled=busy||!contacts.some(c=>c.nick===targetNick());
   $('changeNick').disabled=busy;$('hangup').disabled=!session;
-  const online=session?.channel?.readyState==='open';
+  const online=session?.channel?.readyState==='open'&&!session?.recovering;
   $('photoButton').disabled=!online||!session?.peerPhotos||session?.sendingPhoto;
   $('message').disabled=!online;$('send').disabled=!online;mediaView(session?.av?.view()||AV_IDLE);
 }
@@ -212,7 +212,7 @@ async function respondLookup(raw){
   if(lookups.has(k)&&now-lookups.get(k)<2500)return;
   if(!lookups.has(k)&&lookups.size>=30)return;
   lookups.set(k,now);
-  await signal(peer,{type:'found',sid:peer.sid,card:card(me)});
+  await signal(peer,{type:'found',sid:peer.sid,card:card(me),ice:1});
 }
 function stopSearch(message=''){
   if(search){clearInterval(search.retry);clearTimeout(search.deadline);clearTimeout(search.collect);search=null;}
@@ -243,6 +243,85 @@ async function finishSearch(s){
   s.deadline=setTimeout(()=>{if(search===s)stopSearch('Час підтвердження минув. Спробуй ще раз.');},60000);
 }
 function checkLive(s){if(session!==s)throw Error('Сесію завершено');}
+function iceStatus(s,extra=''){
+  if(session!==s||!$('iceDiag'))return;
+  const d=s.iceWire.summary(),pc=s.pc;
+  $('iceDiag').textContent='ICE: '+(pc.iceConnectionState||pc.connectionState)+' · збір: '+pc.iceGatheringState+' · спроба '+(s.round+1)+'/'+(s.peerIce?MAX_ROUND+1:1)+'\nЛокальні: '+d.local+'\nВіддалені: '+d.remote+' · відхилено: '+d.errors+(s.stunErrors?' · помилки STUN: '+s.stunErrors:'')+(extra?'\n'+extra:'');
+}
+async function inspectPair(s){
+  try{
+    const stats=await s.pc.getStats();if(session!==s)return;
+    let pair;
+    stats.forEach(r=>{if(r.type==='transport'&&r.selectedCandidatePairId)pair=stats.get(r.selectedCandidatePairId);});
+    if(!pair)stats.forEach(r=>{if(r.type==='candidate-pair'&&r.nominated&&r.state==='succeeded')pair=r;});
+    if(pair){const l=stats.get(pair.localCandidateId),r=stats.get(pair.remoteCandidateId);
+      const safe=t=>['host','srflx','prflx','relay'].includes(t)?t:'?';
+      iceStatus(s,'Прямий маршрут: '+safe(l?.candidateType)+' ↔ '+safe(r?.candidateType)+' · '+(l?.protocol==='tcp'?'TCP':'UDP'));
+    }
+  }catch{}
+}
+function connected(s){
+  if(session!==s||s.negotiating||s.applying||!s.remoteReady)return;
+  clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);clearTimeout(s.attemptTimer);clearInterval(s.retry);
+  s.recovering=false;s.negotiating=false;s.iceWire.stopSending();state('online',true);iceStatus(s);void inspectPair(s);controls();
+}
+function armAttempt(s,ms=24000){
+  clearTimeout(s.attemptTimer);
+  s.attemptTimer=setTimeout(()=>{if(session===s&&s.channel?.readyState==='open'&&s.pc.connectionState==='connected'&&!s.negotiating)connected(s);
+    else if(session===s)recover(s);},ms);
+}
+function recover(s){
+  if(session!==s)return;
+  if(!s.peerIce||!s.remoteReady||!ready||s.round>=MAX_ROUND){stop(s,'Прямий ICE не встановлено. Спробуй іншу мережу.');return;}
+  if(s.negotiating){stop(s,'Повторний ICE Offer/Answer не отримано.');return;}
+  if(s.role==='caller'){void restartCaller(s);return;}
+  if(s.requestedRound===s.round)return;
+  s.requestedRound=s.round;s.recovering=true;state('reconnecting...');controls();
+  signal(s.peer,{type:'ice-retry',sid:s.sid,round:s.round}).catch(()=>{});
+  clearTimeout(s.attemptTimer);s.attemptTimer=setTimeout(()=>{if(session===s)stop(s,'Повторний ICE-запит без відповіді');},26000);iceStatus(s,'Очікую повторний Offer');
+}
+function beginRound(s,round){
+  s.round=round;s.iceWire.reset(round);s.remoteReady=false;s.negotiating=true;s.recovering=true;
+  s.answer=null;s.stunErrors=0;clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);clearTimeout(s.attemptTimer);clearInterval(s.retry);
+  state('reconnecting...');iceStatus(s);controls();
+}
+function sendOffer(s,body){
+  s.offer=body;
+  const send=()=>{
+    if(session!==s||!s.negotiating)return;
+    signal(s.peer,body).then(()=>{if(session===s&&s.round===(body.round??0)&&s.pc.connectionState!=='connected'){if(s.peerIce)s.iceWire.startSending();}}).catch(e=>{if(session===s)fail(e)});
+    if(s.peerIce)s.iceWire.resend();
+  };
+  send();clearInterval(s.retry);s.retry=setInterval(send,5000);
+}
+async function restartCaller(s){
+  if(session!==s||s.negotiating||s.role!=='caller'||s.round>=MAX_ROUND)return;
+  beginRound(s,s.round+1);log('Повторний прямий ICE: спроба '+(s.round+1));
+  try{
+    await s.pc.setLocalDescription(await s.pc.createOffer({iceRestart:true}));checkLive(s);
+    sendOffer(s,{type:'restart-offer',sid:s.sid,round:s.round,ice:1,sdp:s.pc.localDescription.sdp});
+    armAttempt(s,30000);
+  }catch(e){if(session===s){fail(e);stop(s,'Не вдалося повторити ICE');}}
+}
+async function setRemote(s,type,sdp){
+  await s.pc.setRemoteDescription({type,sdp});checkLive(s);s.remoteReady=true;await s.iceWire.setRemoteReady(sdp);
+}
+async function sendAnswer(s,type){
+  const sdp=s.peerIce?s.pc.localDescription.sdp:await waitICE(s.pc);checkLive(s);
+  s.answer={type,sid:s.sid,sdp,ice:s.peerIce?1:0,photos:1,av:$('avPanel')?1:0};
+  if(type==='restart-answer')s.answer.round=s.round;
+  await signal(s.peer,s.answer);checkLive(s);
+  if(s.peerIce)s.iceWire.startSending();
+  s.negotiating=false;if(s.pc.connectionState==='connected'&&s.channel?.readyState==='open')connected(s);else armAttempt(s);
+}
+async function restartCallee(s,b){
+  if(!s.peerIce||s.role!=='callee')return;
+  if(b.round===s.round){if(s.answer){await signal(s.peer,s.answer);s.iceWire.resend();}return;}
+  if(b.round!==s.round+1||s.negotiating||b.round>MAX_ROUND)return;
+  beginRound(s,b.round);log('Повторний прямий ICE: спроба '+(s.round+1));
+  try{await setRemote(s,'offer',b.sdp);await s.pc.setLocalDescription(await s.pc.createAnswer());checkLive(s);await sendAnswer(s,'restart-answer');}
+  catch(e){if(session===s){fail(e);stop(s,'Не вдалося повторити ICE');}}
+}
 function waitICE(pc){
   return new Promise((ok,no)=>{
     let timer,finished=false;
@@ -253,7 +332,8 @@ function waitICE(pc){
 }
 function stop(s,reason='З’єднання завершено'){
   if(session!==s)return;s.av?.dispose();dropPhotos(s);session=null;ended.set(s.sid,Date.now());prune(ended);
-  clearInterval(s.retry);clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);
+  clearInterval(s.retry);clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);clearTimeout(s.attemptTimer);s.iceWire.dispose();
+  if($('iceDiag'))$('iceDiag').textContent+='\n'+reason;
   try{s.channel?.close();s.pc.close()}catch{}
   $('messages').replaceChildren();$('message').value='';state('offline');log(reason);controls();
 }
@@ -262,21 +342,28 @@ function setupChannel(s,ch){
   if(s.channel&&s.channel!==ch){ch.close();return;}
   s.channel=ch;ch.binaryType='arraybuffer';setupAV(s);
   s.receiver=new PhotoReceiver(bytes=>{if(session===s){showPhoto(s,bytes,false);photoStatus('Фото отримано');playNotice();}},()=>{if(session===s)photoStatus('Фото не прийнято');},pct=>{if(session===s)photoStatus('Отримання: '+pct+'%');});
-  const online=()=>{if(session!==s)return;clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);clearInterval(s.retry);state('online',true);log('Прямий P2P-канал відкрито');controls()};
+  const online=()=>{if(session!==s)return;connected(s);log('Прямий P2P-канал відкрито');};
   ch.onopen=online;ch.onclose=()=>stop(s,'Канал закрито');ch.onerror=()=>{if(session===s)log('Помилка DataChannel')};
   ch.onmessage=e=>{if(session!==s)return;if(typeof e.data==='string'){if(e.data.startsWith(AV_PREFIX)){if(s.peerAV)void s.av.receive(e.data);return;}if(e.data.length>0&&e.data.length<=4000){log('← '+e.data,'peer');playNotice();}}else if(s.peerPhotos)s.receiver.feed(e.data);};
   if(ch.readyState==='open')online();
 }
 function newSession(peer,sid,role){
-  const pc=new RTCPeerConnection(ICE),s={peer,sid,role,pc,channel:null,answer:null,applying:false,retry:null,timeout:null,disconnectTimer:null,peerPhotos:false,peerAV:false,av:null,sendingPhoto:false,photos:[],receiver:null};
+  const pc=new RTCPeerConnection(ICE),s={peer,sid,role,pc,channel:null,answer:null,applying:false,retry:null,timeout:null,disconnectTimer:null,peerPhotos:false,peerAV:false,av:null,sendingPhoto:false,photos:[],receiver:null,peerIce:peer.ice===1,round:0,negotiating:true,remoteReady:false,recovering:false,stunErrors:0,attemptTimer:null,requestedRound:-1};
+  s.iceWire=new IceExchange(pc,{send:packet=>signal(s.peer,{type:'ice',sid:s.sid,...packet}),onUpdate:()=>iceStatus(s)});
+  pc.onicecandidate=e=>s.iceWire.localCandidate(e);
+  pc.onicegatheringstatechange=()=>iceStatus(s);
+  pc.onicecandidateerror=()=>{s.stunErrors++;iceStatus(s);};
+  pc.oniceconnectionstatechange=()=>{if(session!==s)return;iceStatus(s);if(pc.iceConnectionState==='failed'&&s.remoteReady&&!s.negotiating)recover(s);};
   session=s;$('chat').hidden=false;$('chatTitle').textContent='@'+peer.nick;$('messages').replaceChildren();state('connecting...');log('Встановлення прямого з’єднання...');
-  s.timeout=setTimeout(()=>stop(s,'Не вдалося підключитися. Перевір мережу або чи прийнято виклик.'),90000);
+  s.timeout=setTimeout(()=>{if(session===s){if(s.remoteReady&&!s.negotiating)recover(s);else stop(s,'Не вдалося підключитися. Перевір мережу або чи прийнято виклик.');}},90000);iceStatus(s);
   pc.ondatachannel=e=>{if(e.channel.label&&e.channel.label!=='chat'){e.channel.close();return;}setupChannel(s,e.channel);};
   pc.onconnectionstatechange=()=>{
     if(session!==s)return;
-    if(pc.connectionState==='failed'||pc.connectionState==='closed'){stop(s,'ICE не встановлено. Спробуй іншу мережу.');}
-    if(pc.connectionState==='disconnected'){state('disconnected');clearTimeout(s.disconnectTimer);s.disconnectTimer=setTimeout(()=>stop(s,'Зв’язок втрачено'),12000);}
-    if(pc.connectionState==='connected'){clearTimeout(s.disconnectTimer);if(s.channel?.readyState==='open')state('online',true);}
+    iceStatus(s);
+    if(pc.connectionState==='closed'){stop(s,'З’єднання закрито');return;}
+    if(pc.connectionState==='failed'&&s.remoteReady&&!s.negotiating){recover(s);return;}
+    if(pc.connectionState==='disconnected'&&!s.negotiating){state('disconnected');s.recovering=true;controls();clearTimeout(s.disconnectTimer);s.disconnectTimer=setTimeout(()=>recover(s),6000);}
+    if(pc.connectionState==='connected'&&s.channel?.readyState==='open')connected(s);
   };controls();return s;
 }
 async function call(peer){
@@ -285,10 +372,9 @@ async function call(peer){
   try{
     setupChannel(s,s.pc.createDataChannel('chat',{ordered:true}));
     await s.pc.setLocalDescription(await s.pc.createOffer());checkLive(s);
-    const sdp=await waitICE(s.pc);checkLive(s);
-    const body={type:'offer',sid:s.sid,sdp,card:card(me),target:peer.nick,photos:1,av:$('avPanel')?1:0};
-    const send=()=>{if(session===s&&!s.applying)signal(peer,body).catch(e=>{if(session===s)fail(e)});};
-    send();s.retry=setInterval(send,5000);log('Запит до @'+peer.nick+' надіслано. Очікую прийняття...');
+    const sdp=s.peerIce?s.pc.localDescription.sdp:await waitICE(s.pc);checkLive(s);
+    const body={type:'offer',sid:s.sid,sdp,ice:s.peerIce?1:0,card:card(me),target:peer.nick,photos:1,av:$('avPanel')?1:0};
+    sendOffer(s,body);log('Запит до @'+peer.nick+' надіслано. Очікую прийняття...');
   }catch(e){if(session===s){fail(e);stop(s,'Не вдалося створити Offer');}}
 }
 function closePending(markEnded=false){
@@ -310,12 +396,12 @@ async function incoming(peer,body){
   if(session){
     const s=session;
     if(s.sid===body.sid&&s.peer.box===peer.box){
-      if(s.answer)await signal(peer,s.answer);return;
+      if(s.round===0&&s.answer){await signal(peer,s.answer);s.iceWire.resend();}return;
     }
     if(s.peer.box===peer.box&&s.role==='caller'&&s.channel?.readyState!=='open'&&peer.box<me.box){stop(s,'Одночасний виклик: приймаю запит співрозмовника');}
     else{await signal(peer,{type:'busy',sid:body.sid});return;}
   }
-  const p={peer,body,timer:null};pending=p;
+  const p={peer,body,timer:null,iceItems:[]};pending=p;
   $('incomingNick').textContent='@'+peer.nick+' хоче підключитися';
   $('incomingTrust').textContent=pinned(peer.nick)?'Збережений ключ збігається.':'Новий контакт. Нік не підтверджений; за потреби звір відбиток.';
   $('incomingFingerprint').textContent=await fingerprint(peer);
@@ -327,12 +413,11 @@ async function accept(){
   if(!pending)return;const p=pending;
   try{remember(p.peer);}catch(e){fail(e);closePending(true);return;}
   closePending();$('target').value=p.peer.nick;
-  const s=newSession(p.peer,p.body.sid,'callee');s.peerPhotos=p.body.photos===1;s.peerAV=p.body.av===1&&!!$('avPanel');
+  const s=newSession(p.peer,p.body.sid,'callee');s.peerPhotos=p.body.photos===1;s.peerAV=p.body.av===1&&!!$('avPanel');s.peerIce=p.body.ice===1;await s.iceWire.receive(p.iceItems);
   try{
-    await s.pc.setRemoteDescription({type:'offer',sdp:p.body.sdp});checkLive(s);
+    await setRemote(s,'offer',p.body.sdp);
     await s.pc.setLocalDescription(await s.pc.createAnswer());checkLive(s);
-    const sdp=await waitICE(s.pc);checkLive(s);s.answer={type:'answer',sid:s.sid,sdp,photos:1,av:$('avPanel')?1:0};
-    await signal(p.peer,s.answer).catch(e=>{if(session===s)fail(e)});
+    await sendAnswer(s,'answer');
     log('Answer створено автоматично');
   }catch(e){if(session===s){fail(e);stop(s,'Не вдалося створити Answer');}}
 }
@@ -343,17 +428,22 @@ async function receive(raw){
   if(seen.has(b.id)||ended.has(b.sid))return;seen.set(b.id,Date.now());
   if(b.type==='found'){
     const s=search;if(!s||s.sid!==b.sid||b.card.nick!==s.nick||s.peer)return;
-    s.found.set(b.card.box+':'+b.card.pub,b.card);
+    s.found.set(b.card.box+':'+b.card.pub,{...b.card,ice:b.ice===1?1:0});
     if(!s.collect){s.collect=setTimeout(()=>finishSearch(s).catch(e=>{fail(e);stopSearch('Пошук завершився помилкою');}),1400);}
     return;
   }
   if(b.type==='offer'){await incoming(b.card,b);return;}
+  if(pending&&b.type==='ice'&&b.round===0&&pending.body.ice===1&&pending.body.sid===b.sid&&pending.peer.box===peer.box&&pending.peer.pub===peer.pub){if(b.items.length>=pending.iceItems.length)pending.iceItems=b.items;return;}
   if(pending&&b.type==='hangup'&&pending.body.sid===b.sid&&pending.peer.box===peer.box&&pending.peer.pub===peer.pub){closePending(true);return;}
   const s=session;
   if(!s||s.peer.box!==peer.box||s.peer.pub!==peer.pub||s.sid!==b.sid)return;
-  if(b.type==='answer'&&s.role==='caller'&&!s.applying&&s.pc.signalingState==='have-local-offer'){
-    s.applying=true;s.peerPhotos=b.photos===1;s.peerAV=b.av===1&&!!$('avPanel');clearInterval(s.retry);
-    try{await s.pc.setRemoteDescription({type:'answer',sdp:b.sdp});checkLive(s);log('Answer отримано. ICE підключається...');}
+  if(b.type==='ice'&&s.peerIce&&b.round===s.round){await s.iceWire.receive(b.items);return;}
+  if(b.type==='ice-retry'&&s.peerIce&&s.role==='caller'&&b.round===s.round&&!s.negotiating&&s.remoteReady){recover(s);return;}
+  if(b.type==='restart-offer'){await restartCallee(s,b);return;}
+  if((b.type==='answer'&&s.round===0||b.type==='restart-answer'&&b.round===s.round&&s.round>0)&&s.role==='caller'&&!s.applying&&s.negotiating&&s.pc.signalingState==='have-local-offer'){
+    s.applying=true;clearInterval(s.retry);
+    if(s.round===0){s.peerPhotos=b.photos===1;s.peerAV=b.av===1&&!!$('avPanel');s.peerIce=s.peerIce&&b.ice===1;}
+    try{await setRemote(s,'answer',b.sdp);checkLive(s);s.negotiating=false;s.applying=false;log('Answer отримано. ICE підключається...');if(s.pc.connectionState==='connected'&&s.channel?.readyState==='open')connected(s);else armAttempt(s);}
     catch(e){if(session===s){fail(e);stop(s,'Не вдалося застосувати Answer');}}
   }else if(b.type==='hangup')stop(s,'Співрозмовник завершив з’єднання');
   else if(b.type==='busy'&&s.role==='caller'&&s.channel?.readyState!=='open')stop(s,'Співрозмовник зайнятий');
@@ -403,7 +493,7 @@ $('photoInput').onchange=async()=>{
   }catch(e){if(session===s)photoStatus(e.message||'Помилка фото');}
   finally{if(session===s){s.sendingPhoto=false;controls();}}
 };
-$('messageForm').onsubmit=e=>{e.preventDefault();const text=$('message').value.trim(),s=session;if(!text||text.startsWith(AV_PREFIX)||s?.channel?.readyState!=='open')return;try{s.channel.send(text);log('→ '+text,'me');$('message').value=''}catch(e){fail(e)}};
+$('messageForm').onsubmit=e=>{e.preventDefault();const text=$('message').value.trim(),s=session;if(!text||text.startsWith(AV_PREFIX)||s?.channel?.readyState!=='open'||s.recovering)return;try{s.channel.send(text);log('→ '+text,'me');$('message').value=''}catch(e){fail(e)}};
 window.addEventListener('pagehide',()=>{closeAudio();stopSearch();closePending();if(session)stop(session);$('messages').replaceChildren();$('message').value='';const old=client;client=null;old?.end(true)});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 (async()=>{try{if(!window.isSecureContext||!crypto.subtle)throw Error('Потрібен HTTPS та сучасний браузер');me=await identityStore();if(me)await profile();else $('start').disabled=false;}catch(e){fail(e)}})();
