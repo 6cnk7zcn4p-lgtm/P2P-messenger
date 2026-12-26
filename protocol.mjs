@@ -1,4 +1,5 @@
 // Nicknames are public rendezvous names, not verified identities.
+import {validRound,validatedCandidates} from "./ice.mjs?v=1.4";
 const enc=new TextEncoder(), dec=new TextDecoder();
 export const MAX_AGE=120_000;
 export const randomID=()=>b64(crypto.getRandomValues(new Uint8Array(24)));
@@ -66,8 +67,17 @@ export async function openPacket(me,peer,p,now=Date.now()){
   const iv=unb64(p.iv);if(iv.length!==12)throw Error('Некоректний IV');
   const key=await aesKey(me,peer), bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:aad(peer,me)},key,unb64(p.data));
   const b=JSON.parse(dec.decode(bytes));
-  if(!validID(b.id)||!validID(b.sid)||!Number.isSafeInteger(b.ts)||Math.abs(now-b.ts)>MAX_AGE||!['found','offer','answer','hangup','busy','decline'].includes(b.type))throw Error('Прострочений або некоректний пакет');
-  if(['offer','answer'].includes(b.type)&&(typeof b.sdp!=='string'||b.sdp.length>64000||!/^v=0\r?\n/.test(b.sdp)||!/^a=candidate:/m.test(b.sdp)))throw Error('SDP без ICE-кандидатів');
+  if(!validID(b.id)||!validID(b.sid)||!Number.isSafeInteger(b.ts)||Math.abs(now-b.ts)>MAX_AGE||!['found','offer','answer','hangup','busy','decline','ice','ice-retry','restart-offer','restart-answer'].includes(b.type))throw Error('Прострочений або некоректний пакет');
+  if(['offer','answer','restart-offer','restart-answer'].includes(b.type)){
+    const restart=b.type.startsWith('restart-');
+    if(typeof b.sdp!=='string'||b.sdp.length>64000||!/^v=0\r?\n/.test(b.sdp)||(!/^a=candidate:/m.test(b.sdp)&&b.ice!==1))throw Error('SDP без ICE-кандидатів');
+    if(/\btyp relay(?:\s|$)/m.test(b.sdp))throw Error('TURN не дозволено');
+    if(restart&&(!validRound(b.round)||b.round===0||b.ice!==1))throw Error('Некоректне повторне підключення');
+  }
+  if(b.type==='ice'||b.type==='ice-retry'){
+    if(!validRound(b.round))throw Error('Некоректна генерація ICE');
+    if(b.type==='ice')b.items=validatedCandidates(b.items);
+  }
   if(['found','offer'].includes(b.type)){
     b.card=await validateCard(b.card);
     if(b.card.box!==peer.box||b.card.pub!==peer.pub)throw Error('Підміна ключа');
@@ -83,4 +93,5 @@ export async function parseLookup(raw,now=Date.now()){
 export const inbox=box=>'p2p-messenger-v2/in/'+box;
 export const rendezvous=nick=>'p2p-messenger-v2/find/'+normalizeNick(nick);
 export function pinnedMatch(pinned,peer){return !pinned||(pinned.nick===peer.nick&&pinned.box===peer.box&&pinned.pub===peer.pub);}
+
 
