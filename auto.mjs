@@ -8,57 +8,102 @@ const CONTACTS='p2p-nick-contacts-v2';
 let me,contacts=[],client=null,ready=false,search=null,pending=null,session=null,seen=new Map(),ended=new Map(),lookups=new Map(),queue=Promise.resolve(),queued=0;
 const fail=e=>{$('notice').textContent=String(e?.message||e);};
 const clearNotice=()=>{$('notice').textContent='';};
-// Procedural, short notification click. No file, storage, microphone or network.
+// Procedural notification click, with Web Audio and an in-memory WAV fallback.
 let audioContext=null,clickBuffer=null,audioMaster=null,soundEnabled=true,lastClick=0;
+let audioElement=null,audioPattern='',preferElement=false,audioAllowed=false,audioGeneration=0;
+const clickGain=()=>nativeIdentityAvailable()?0.12:0.26;
+const clickDuration=0.075;
+function clickSample(t){
+  if(t<0||t>=clickDuration)return 0;
+  const env=Math.min(1,t/0.0015)*Math.exp(-t/0.017);
+  return env*(0.68*Math.sin(2*Math.PI*980*t)+0.25*Math.sin(2*Math.PI*1720*t)+0.07*Math.sin(2*Math.PI*2470*t));
+}
 function soundUI(){
   const b=$('soundToggle');if(!b)return;
-  b.textContent=!soundEnabled?'🔕 Звук: вимк.':audioContext?.state==='running'?'🔔 Звук: увімк.':'🔔 Звук: активувати';
+  b.textContent=!soundEnabled?'🔕 Звук: вимк.':preferElement||audioContext?.state==='running'?'🔔 Звук: увімк.':'🔔 Звук: активувати';
   b.setAttribute('aria-pressed',String(soundEnabled));
 }
 async function unlockAudio(){
   if(!soundEnabled)return;
+  audioAllowed=true;
   try{
     if(!audioContext){
       const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)return;
-      audioContext=new Audio();audioMaster=audioContext.createGain();audioMaster.gain.value=0.12;audioMaster.connect(audioContext.destination);
-      const rate=audioContext.sampleRate,n=Math.ceil(rate*0.048);
+      audioContext=new Audio();audioMaster=audioContext.createGain();audioMaster.gain.value=clickGain();audioMaster.connect(audioContext.destination);
+      const rate=audioContext.sampleRate,n=Math.ceil(rate*clickDuration);
       clickBuffer=audioContext.createBuffer(1,n,rate);const samples=clickBuffer.getChannelData(0);
-      // A dry, damped wooden tap, not a melody. Short attack prevents a harsh pop.
-      for(let i=0;i<n;i++){
-        const t=i/rate,env=Math.min(1,t/0.0015)*Math.exp(-t/0.009);
-        samples[i]=env*(0.68*Math.sin(2*Math.PI*980*t)+0.25*Math.sin(2*Math.PI*1720*t)+0.07*Math.sin(2*Math.PI*2470*t));
-      }
+      for(let i=0;i<n;i++)samples[i]=clickSample(i/rate);
     }
     if(audioContext.state!=='running')await audioContext.resume();
     soundUI();
-  }catch{/* Autoplay restrictions must never interrupt messaging. */}
+  }catch{/* Sound is optional; messaging never depends on it. */}
 }
-function playNotice(kind='message',preview=false){
-  if(!soundEnabled||audioContext?.state!=='running'||!clickBuffer||!audioMaster)return;
-  if(!preview&&kind!=='call'&&Date.now()-lastClick<180)return;
-  lastClick=Date.now();
+function wavData(kind){
+  const rate=24000,offset=0.115,total=clickDuration+(kind==='call'?offset:0),n=Math.ceil(rate*total);
+  const data=new Uint8Array(44+n*2),v=new DataView(data.buffer);
+  const four=(at,str)=>{for(let i=0;i<4;i++)data[at+i]=str.charCodeAt(i)};
+  four(0,'RIFF');v.setUint32(4,data.length-8,true);four(8,'WAVE');four(12,'fmt ');v.setUint32(16,16,true);
+  v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);
+  v.setUint16(32,2,true);v.setUint16(34,16,true);four(36,'data');v.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++){const t=i/rate,w=clickSample(t)+(kind==='call'?clickSample(t-offset):0);v.setInt16(44+i*2,Math.round(32767*clickGain()*w),true)}
+  let raw='';for(const byte of data)raw+=String.fromCharCode(byte);
+  return 'data:audio/wav;base64,'+btoa(raw);
+}
+async function playElement(kind){
+  const generation=audioGeneration;
+  try{
+    if(!soundEnabled||!window.Audio)return false;
+    if(!audioElement){audioElement=new window.Audio();audioElement.preload='auto';}
+    if(audioPattern!==kind){audioElement.src=wavData(kind);audioPattern=kind;}
+    try{audioElement.currentTime=0}catch{}
+    await audioElement.play();
+    if(generation!==audioGeneration||!soundEnabled)return false;
+    preferElement=true;soundUI();return true;
+  }catch{return false}
+}
+function playWeb(kind){
+  if(!soundEnabled||audioContext?.state!=='running'||!clickBuffer||!audioMaster)return false;
   try{
     const at=audioContext.currentTime+0.005;
     for(const delay of kind==='call'?[0,0.115]:[0]){
       const node=audioContext.createBufferSource();node.buffer=clickBuffer;node.connect(audioMaster);
       node.onended=()=>node.disconnect();node.start(at+delay);
     }
-  }catch{/* Audio failure is non-fatal. */}
+    return true;
+  }catch{return false}
 }
-function audioGesture(e){if(e.target!==$('soundToggle'))void unlockAudio();}
+function playNotice(kind='message',preview=false){
+  if(!soundEnabled||!audioAllowed)return;
+  if(!preview&&kind!=='call'&&Date.now()-lastClick<180)return;
+  lastClick=Date.now();
+  if(preferElement||audioContext?.state!=='running'){
+    void playElement(kind).then(ok=>{if(!ok)playWeb(kind)});
+  }else if(!playWeb(kind)){void playElement(kind);}
+}
+function audioGesture(e){if(e.target!==$('soundToggle')&&e.target!==$('soundTest'))void unlockAudio();}
 for(const event of ['pointerup','touchend','click','keydown'])window.addEventListener(event,audioGesture,{passive:true});
+async function testSound(){
+  soundEnabled=true;if(audioMaster)audioMaster.gain.value=clickGain();
+  const warming=unlockAudio(); // called directly within the user's gesture
+  const played=await playElement('message'); // fallback unlock also runs before first await
+  if(!played){await Promise.race([warming,new Promise(ok=>setTimeout(ok,800))]);playWeb('message');}
+  soundUI();
+}
+if($('soundTest'))$('soundTest').onclick=testSound;
 if($('soundToggle'))$('soundToggle').onclick=async()=>{
-  if(soundEnabled&&audioContext?.state==='running'){
-    soundEnabled=false;if(audioMaster)audioMaster.gain.value=0;
+  if(soundEnabled&&(preferElement||audioContext?.state==='running')){
+    soundEnabled=false;if(audioMaster)audioMaster.gain.value=0;audioElement?.pause();
   }else{
-    soundEnabled=true;if(audioMaster)audioMaster.gain.value=0.12;
+    soundEnabled=true;if(audioMaster)audioMaster.gain.value=clickGain();
     await unlockAudio();playNotice('message',true);
   }
   soundUI();
 };
 function closeAudio(){
+  audioGeneration++;audioAllowed=false;preferElement=false;
   const ctx=audioContext;audioContext=null;clickBuffer=null;audioMaster=null;
   if(ctx)try{ctx.close().catch(()=>{});}catch{}
+  if(audioElement){audioElement.pause();audioElement.removeAttribute('src');audioElement.load();audioElement=null;audioPattern='';}
 }
 function state(text,online=false){$('rtcStatus').textContent='P2P: '+text;$('rtcStatus').classList.toggle('online',online);}
 function log(s,type='system'){const d=document.createElement('div');d.className='message '+type;d.textContent=s;$('messages').append(d);trimMessages();$('messages').scrollTop=$('messages').scrollHeight;}
