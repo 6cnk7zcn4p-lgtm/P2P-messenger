@@ -11,7 +11,19 @@ export function normalizeNick(s){
   return n;
 }
 export function validID(id){return typeof id==='string'&&/^[A-Za-z0-9_-]{32}$/.test(id);}
+export const nativeIdentityAvailable=()=>typeof globalThis.window?.webkit?.messageHandlers?.p2pIdentity?.postMessage==='function';
+async function nativeCall(body){return window.webkit.messageHandlers.p2pIdentity.postMessage(body);}
+async function checkedNativeIdentity(value){
+  if(!value||value.native!==true||normalizeNick(value.nick)!==value.nick)throw Error('Некоректна ідентичність iPhone');
+  await validatePeer(value);
+  return {native:true,nick:value.nick,box:value.box,pub:value.pub};
+}
+export async function loadNativeIdentity(){
+  const value=await nativeCall({op:'get'});
+  return value===null?null:checkedNativeIdentity(value);
+}
 export async function makeIdentity(nick){
+  if(nativeIdentityAvailable())return checkedNativeIdentity(await nativeCall({op:'save',nick:normalizeNick(nick)}));
   const keys=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},false,['deriveBits']);
   return {nick:normalizeNick(nick),box:randomID(),pub:b64(await crypto.subtle.exportKey('raw',keys.publicKey)),privateKey:keys.privateKey};
 }
@@ -33,7 +45,11 @@ export async function fingerprint(c){
   return Array.from(d,b=>b.toString(16).padStart(2,'0')).join('').toUpperCase().match(/.{4}/g).join(' ');
 }
 async function aesKey(me,peer){
-  const pub=await importPub(peer.pub), bits=await crypto.subtle.deriveBits({name:'ECDH',public:pub},me.privateKey,256);
+  const pub=await importPub(peer.pub);
+  const bits=me.native
+    ? unb64(await nativeCall({op:'derive',pub:peer.pub}))
+    : await crypto.subtle.deriveBits({name:'ECDH',public:pub},me.privateKey,256);
+  if(bits.byteLength!==32)throw Error('Некоректний спільний ключ');
   const root=await crypto.subtle.importKey('raw',bits,'HKDF',false,['deriveKey']);
   const pair=[me.box+':'+me.pub,peer.box+':'+peer.pub].sort().join('|');
   return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:enc.encode(pair),info:enc.encode('P2P-nick-signal-v2')},root,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
@@ -67,3 +83,4 @@ export async function parseLookup(raw,now=Date.now()){
 export const inbox=box=>'p2p-messenger-v2/in/'+box;
 export const rendezvous=nick=>'p2p-messenger-v2/find/'+normalizeNick(nick);
 export function pinnedMatch(pinned,peer){return !pinned||(pinned.nick===peer.nick&&pinned.box===peer.box&&pinned.pub===peer.pub);}
+
