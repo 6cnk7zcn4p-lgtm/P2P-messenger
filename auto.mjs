@@ -1,4 +1,4 @@
-import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs';
+import {card,makeIdentity,fingerprint,seal,openPacket,lookup,parseLookup,inbox,rendezvous,randomID,normalizeNick,validatePeer,pinnedMatch,MAX_AGE,nativeIdentityAvailable,loadNativeIdentity} from './protocol.mjs?v=ios-1.1.1';
 const $=id=>document.getElementById(id);
 if(nativeIdentityAvailable())window.__p2pNativeIdentityV1=true;
 const BROKER='wss://broker.emqx.io:8084/mqtt';
@@ -228,7 +228,7 @@ $('start').onclick=async()=>{
 };
 $('changeNick').onclick=()=>{
   if(session||search||pending||!confirm(nativeIdentityAvailable()?'Змінити нік? Ключ iPhone залишиться, але новий нік потрібно підтвердити.':'Змінити нік? Буде створено новий ключ. Співрозмовники мають підтвердити його заново.'))return;
-  const old=client;client=null;old?.end(true);relayState(false,'offline');$('profile').hidden=true;$('dial').hidden=true;$('chat').hidden=true;$('setup').hidden=false;$('nickname').value=me.nick;$('nickname').focus();
+  const old=client;client=null;old?.end(true);relayState(false,'offline');$('profile').hidden=true;$('dial').hidden=true;$('chat').hidden=true;$('setup').hidden=false;$('nickname').value=me.nick;$('start').disabled=false;$('nickname').focus();
 };
 $('target').oninput=controls;$('dialForm').onsubmit=e=>{e.preventDefault();startSearch()};
 $('confirmKey').onclick=()=>{
@@ -246,5 +246,5 @@ $('hangup').onclick=()=>{const s=session;if(s){signal(s.peer,{type:'hangup',sid:
 $('messageForm').onsubmit=e=>{e.preventDefault();const text=$('message').value.trim(),s=session;if(!text||s?.channel?.readyState!=='open')return;try{s.channel.send(text);log('→ '+text,'me');$('message').value=''}catch(e){fail(e)}};
 window.addEventListener('pagehide',()=>{stopSearch();closePending();if(session)stop(session);const old=client;client=null;old?.end(true)});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
-(async()=>{try{if(!window.isSecureContext||!crypto.subtle)throw Error('Потрібен HTTPS та сучасний браузер');me=await identityStore();if(me)await profile();}catch(e){fail(e)}})();
+(async()=>{try{if(!window.isSecureContext||!crypto.subtle)throw Error('Потрібен HTTPS та сучасний браузер');me=await identityStore();if(me)await profile();else $('start').disabled=false;}catch(e){fail(e)}})();
 
