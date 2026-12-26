@@ -8,6 +8,58 @@ const CONTACTS='p2p-nick-contacts-v2';
 let me,contacts=[],client=null,ready=false,search=null,pending=null,session=null,seen=new Map(),ended=new Map(),lookups=new Map(),queue=Promise.resolve(),queued=0;
 const fail=e=>{$('notice').textContent=String(e?.message||e);};
 const clearNotice=()=>{$('notice').textContent='';};
+// Procedural, short notification click. No file, storage, microphone or network.
+let audioContext=null,clickBuffer=null,audioMaster=null,soundEnabled=true,lastClick=0;
+function soundUI(){
+  const b=$('soundToggle');
+  b.textContent=!soundEnabled?'🔕 Звук: вимк.':audioContext?.state==='running'?'🔔 Звук: увімк.':'🔔 Звук: активувати';
+  b.setAttribute('aria-pressed',String(soundEnabled));
+}
+async function unlockAudio(){
+  if(!soundEnabled||document.hidden)return;
+  try{
+    if(!audioContext){
+      const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)return;
+      audioContext=new Audio();audioMaster=audioContext.createGain();audioMaster.gain.value=0.12;audioMaster.connect(audioContext.destination);
+      const rate=audioContext.sampleRate,n=Math.ceil(rate*0.048);
+      clickBuffer=audioContext.createBuffer(1,n,rate);const samples=clickBuffer.getChannelData(0);
+      // A dry, damped wooden tap, not a melody. Short attack prevents a harsh pop.
+      for(let i=0;i<n;i++){
+        const t=i/rate,env=Math.min(1,t/0.0015)*Math.exp(-t/0.009);
+        samples[i]=env*(0.68*Math.sin(2*Math.PI*980*t)+0.25*Math.sin(2*Math.PI*1720*t)+0.07*Math.sin(2*Math.PI*2470*t));
+      }
+    }
+    if(audioContext.state!=='running')await audioContext.resume();
+    soundUI();
+  }catch{/* Autoplay restrictions must never interrupt messaging. */}
+}
+function playNotice(kind='message',preview=false){
+  if(!soundEnabled||document.hidden||audioContext?.state!=='running'||!clickBuffer||!audioMaster)return;
+  if(!preview&&kind!=='call'&&Date.now()-lastClick<180)return;
+  lastClick=Date.now();
+  try{
+    const at=audioContext.currentTime+0.005;
+    for(const delay of kind==='call'?[0,0.115]:[0]){
+      const node=audioContext.createBufferSource();node.buffer=clickBuffer;node.connect(audioMaster);
+      node.onended=()=>node.disconnect();node.start(at+delay);
+    }
+  }catch{/* Audio failure is non-fatal. */}
+}
+function audioGesture(e){if(e.target!==$('soundToggle'))void unlockAudio();}
+for(const event of ['pointerup','touchend','click','keydown'])window.addEventListener(event,audioGesture,{passive:true});
+$('soundToggle').onclick=async()=>{
+  if(soundEnabled&&audioContext?.state==='running'){
+    soundEnabled=false;if(audioMaster)audioMaster.gain.value=0;
+  }else{
+    soundEnabled=true;if(audioMaster)audioMaster.gain.value=0.12;
+    await unlockAudio();playNotice('message',true);
+  }
+  soundUI();
+};
+function closeAudio(){
+  const ctx=audioContext;audioContext=null;clickBuffer=null;audioMaster=null;
+  if(ctx)try{ctx.close().catch(()=>{});}catch{}
+}
 function state(text,online=false){$('rtcStatus').textContent='P2P: '+text;$('rtcStatus').classList.toggle('online',online);}
 function log(s,type='system'){const d=document.createElement('div');d.className='message '+type;d.textContent=s;$('messages').append(d);trimMessages();$('messages').scrollTop=$('messages').scrollHeight;}
 function trimMessages(){const list=$('messages');while(list.children.length>120){const first=list.children[0];if(first.dataset?.photoUrl&&session){URL.revokeObjectURL(first.dataset.photoUrl);session.photos=session.photos.filter(x=>x.node!==first);}first.remove();}}
@@ -140,10 +192,10 @@ function setupChannel(s,ch){
   if(session!==s){ch.close();return;}
   if(s.channel&&s.channel!==ch){ch.close();return;}
   s.channel=ch;ch.binaryType='arraybuffer';
-  s.receiver=new PhotoReceiver(bytes=>{if(session===s){showPhoto(s,bytes,false);photoStatus('Фото отримано');}},()=>{if(session===s)photoStatus('Фото не прийнято');},pct=>{if(session===s)photoStatus('Отримання: '+pct+'%');});
+  s.receiver=new PhotoReceiver(bytes=>{if(session===s){showPhoto(s,bytes,false);photoStatus('Фото отримано');playNotice();}},()=>{if(session===s)photoStatus('Фото не прийнято');},pct=>{if(session===s)photoStatus('Отримання: '+pct+'%');});
   const online=()=>{if(session!==s)return;clearTimeout(s.timeout);clearTimeout(s.disconnectTimer);clearInterval(s.retry);state('online',true);log('Прямий P2P-канал відкрито');controls()};
   ch.onopen=online;ch.onclose=()=>stop(s,'Канал закрито');ch.onerror=()=>{if(session===s)log('Помилка DataChannel')};
-  ch.onmessage=e=>{if(session!==s)return;if(typeof e.data==='string'){if(e.data.length<=4000)log('← '+e.data,'peer');}else if(s.peerPhotos)s.receiver.feed(e.data);};
+  ch.onmessage=e=>{if(session!==s)return;if(typeof e.data==='string'){if(e.data.length>0&&e.data.length<=4000){log('← '+e.data,'peer');playNotice();}}else if(s.peerPhotos)s.receiver.feed(e.data);};
   if(ch.readyState==='open')online();
 }
 function newSession(peer,sid,role){
@@ -199,7 +251,7 @@ async function incoming(peer,body){
   $('incomingTrust').textContent=pinned(peer.nick)?'Збережений ключ збігається.':'Новий контакт. Нік не підтверджений; за потреби звір відбиток.';
   $('incomingFingerprint').textContent=await fingerprint(peer);
   if(pending!==p)return;
-  $('incoming').hidden=false;$('incoming').scrollIntoView({block:'nearest'});controls();
+  $('incoming').hidden=false;$('incoming').scrollIntoView({block:'nearest'});controls();playNotice('call');
   p.timer=setTimeout(()=>{if(pending===p){closePending(true);fail('Час вхідного виклику минув');}},75000);
 }
 async function accept(){
@@ -273,8 +325,9 @@ $('photoInput').onchange=async()=>{
   finally{if(session===s){s.sendingPhoto=false;controls();}}
 };
 $('messageForm').onsubmit=e=>{e.preventDefault();const text=$('message').value.trim(),s=session;if(!text||s?.channel?.readyState!=='open')return;try{s.channel.send(text);log('→ '+text,'me');$('message').value=''}catch(e){fail(e)}};
-window.addEventListener('pagehide',()=>{stopSearch();closePending();if(session)stop(session);$('messages').replaceChildren();$('message').value='';const old=client;client=null;old?.end(true)});
+window.addEventListener('pagehide',()=>{closeAudio();stopSearch();closePending();if(session)stop(session);$('messages').replaceChildren();$('message').value='';const old=client;client=null;old?.end(true)});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 (async()=>{try{if(!window.isSecureContext||!crypto.subtle)throw Error('Потрібен HTTPS та сучасний браузер');me=await identityStore();if(me)await profile();else $('start').disabled=false;}catch(e){fail(e)}})();
+
 
 
