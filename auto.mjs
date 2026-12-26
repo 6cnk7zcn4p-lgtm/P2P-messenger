@@ -11,7 +11,7 @@ const clearNotice=()=>{$('notice').textContent='';};
 // Procedural, short notification click. No file, storage, microphone or network.
 let audioContext=null,clickBuffer=null,audioMaster=null,soundEnabled=true,lastClick=0;
 function soundUI(){
-  const b=$('soundToggle');
+  const b=$('soundToggle');if(!b)return;
   b.textContent=!soundEnabled?'🔕 Звук: вимк.':audioContext?.state==='running'?'🔔 Звук: увімк.':'🔔 Звук: активувати';
   b.setAttribute('aria-pressed',String(soundEnabled));
 }
@@ -47,7 +47,7 @@ function playNotice(kind='message',preview=false){
 }
 function audioGesture(e){if(e.target!==$('soundToggle'))void unlockAudio();}
 for(const event of ['pointerup','touchend','click','keydown'])window.addEventListener(event,audioGesture,{passive:true});
-$('soundToggle').onclick=async()=>{
+if($('soundToggle'))$('soundToggle').onclick=async()=>{
   if(soundEnabled&&audioContext?.state==='running'){
     soundEnabled=false;if(audioMaster)audioMaster.gain.value=0;
   }else{
