@@ -80,16 +80,8 @@ function playNotice(kind='message',preview=false){
     void playElement(kind).then(ok=>{if(!ok)playWeb(kind)});
   }else if(!playWeb(kind)){void playElement(kind);}
 }
-function audioGesture(e){if(e.target!==$('soundToggle')&&e.target!==$('soundTest'))void unlockAudio();}
+function audioGesture(e){if(e.target!==$('soundToggle'))void unlockAudio();}
 for(const event of ['pointerup','touchend','click','keydown'])window.addEventListener(event,audioGesture,{passive:true});
-async function testSound(){
-  soundEnabled=true;if(audioMaster)audioMaster.gain.value=clickGain();
-  const warming=unlockAudio(); // called directly within the user's gesture
-  const played=await playElement('message'); // fallback unlock also runs before first await
-  if(!played){await Promise.race([warming,new Promise(ok=>setTimeout(ok,800))]);playWeb('message');}
-  soundUI();
-}
-if($('soundTest'))$('soundTest').onclick=testSound;
 if($('soundToggle'))$('soundToggle').onclick=async()=>{
   if(soundEnabled&&(preferElement||audioContext?.state==='running')){
     soundEnabled=false;if(audioMaster)audioMaster.gain.value=0;audioElement?.pause();
